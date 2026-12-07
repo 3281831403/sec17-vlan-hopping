@@ -6,7 +6,9 @@ ERROR = "invalid vlan guard request"
 STAGES = ("document", "frame", "tags", "vlan", "emit")
 PORT_MODES = ("access", "trunk")
 KINDS = ("untagged", "single", "double")
-TPIDS = {"none": 0, "8100": 1, "88a8": 1}
+# Ethertype tokens encode the exact tag-stack depth they pair with:
+# no tags -> "none", one 802.1Q tag -> "8100", two tags -> "88a8".
+TPIDS = {"none": 0, "8100": 1, "88a8": 2}
 MAX_PORTS = 8
 MAX_ALLOWED = 6
 MAX_PROTECTED = 4
@@ -68,6 +70,14 @@ def _vlans(value, low, limit):
     return frozen
 
 
+def _strict_ascending(values):
+    """True only for a non-empty/short list whose neighbours strictly rise.
+
+    Pairwise ``<`` rejects both reversed order and duplicate entries.
+    """
+    return all(values[i] < values[i + 1] for i in range(len(values) - 1))
+
+
 def profile():
     """Report the vocabulary, the stage order and the tag budgets."""
     return {
@@ -96,10 +106,10 @@ def parse_switch(document):
     defaults = switch["defaults"]
     if not isinstance(defaults, dict) or set(defaults) != {"native_vlan", "max_mtu"}:
         _fail()
-    default_vlan = _count(defaults["native_vlan"], MIN_VLAN, MAX_VLAN + 1)
+    default_vlan = _count(defaults["native_vlan"], MIN_VLAN, MAX_VLAN)
     default_mtu = _count(defaults["max_mtu"], MIN_MTU, MAX_MTU)
     protected = _vlans(document["protected"], 1, MAX_PROTECTED)
-    if protected != sorted(set(protected)):
+    if not _strict_ascending(protected):
         _fail()
     ports = document["ports"]
     if not isinstance(ports, list) or not 1 <= len(ports) <= MAX_PORTS:
@@ -124,9 +134,11 @@ def parse_switch(document):
             _fail()
         native = _count(entry["native_vlan"], MIN_VLAN, MAX_VLAN)
         allowed = _vlans(entry["allowed"], 0, MAX_ALLOWED)
-        if len(set(allowed)) != len(allowed):
+        if not _strict_ascending(allowed):
             _fail()
-        if allowed and allowed[0] == native:
+        # The port native VLAN must never be duplicated into the allowlist:
+        # membership has to be checked at every position, not just the head.
+        if native in allowed:
             _fail()
         mtu = _count(entry["max_mtu"], MIN_MTU, MAX_MTU)
         if mtu > default_mtu:
@@ -146,7 +158,7 @@ def parse_switch(document):
         )
     for vlan in protected:
         for entry in frozen:
-            if entry["mode"] == "trunk" and entry["native_vlan"] == vlan:
+            if entry["mode"] == "access" and entry["native_vlan"] == vlan:
                 _fail()
     return {
         "name": name,
@@ -223,7 +235,9 @@ def _vlan_reason(state, fields, entry):
     tags = fields["tags"]
     native = entry["native_vlan"]
     if entry["mode"] == "access":
-        if kind == "double":
+        # An access port carries only untagged frames; one or two tags are
+        # both refused here (the tag-stage encoding check already passed).
+        if kind != "untagged":
             return "tag_on_access"
         vlan = native
     else:
@@ -236,14 +250,23 @@ def _vlan_reason(state, fields, entry):
                 return "vlan_not_allowed"
             vlan = tags[0]
         else:
-            if tags[1] != native:
+            # Double-tag admission: the OUTER tag (tags[0]) must equal the
+            # port native VLAN that the trunk strips, and the INNER tag
+            # (tags[1]) is the effective VLAN and must be allowlisted.
+            outer, inner = tags[0], tags[1]
+            if outer != native:
                 return "double_tag_denied"
-            if tags[1] == native or tags[1] not in entry["allowed"]:
+            if inner == native or inner not in entry["allowed"]:
                 return "vlan_not_allowed"
-            vlan = tags[1]
-    if vlan in state["protected"] and kind == "double":
+            vlan = inner
+    # Broadcast-domain isolation gate on the effective (innermost) VLAN.
+    # It applies to untagged, single and double stacks alike: a double-tag
+    # hop whose stripped inner tag lands in a protected VLAN is dropped.
+    if vlan in state["protected"]:
         return "protected_vlan"
-    if fields["mtu"] >= entry["max_mtu"]:
+    # A frame is oversized only when its length is strictly above the
+    # port ceiling; equality is the accepted boundary.
+    if fields["mtu"] > entry["max_mtu"]:
         return "mtu_exceeded"
     return ""
 
@@ -253,7 +276,9 @@ def _reject(stage, reason):
         "state": "dropped",
         "stage": stage,
         "reason": reason,
-        "stages": list(STAGES[: STAGES.index(stage)]),
+        # Trace the pipeline through the stage that stopped the run; every
+        # later stage is absent and all emitted data fields are rolled back.
+        "stages": list(STAGES[: STAGES.index(stage) + 1]),
         "port": "",
         "kind": "",
         "vlan": 0,
